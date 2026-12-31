@@ -421,7 +421,7 @@ restore_login_screen() {
         as_root rc-update del rdm default
         [ -z "$before" ] || as_root rc-update add "$before" default || before=
     else
-        return
+        return 0
     fi
     as_root rm -f "$REPLACED_SCREEN"
     if [ -n "$before" ]; then
