@@ -9,6 +9,9 @@ SHARE=/usr/share/runome
 EXTENSION=/var/lib/extensions/runome
 NEXT_EXTENSION=/var/lib/runome/next
 OLD_EXTENSION=/var/lib/runome/old
+SCREEN_LINK=/etc/systemd/system/display-manager.service
+# Names the login screen that RUNOME replaced, which comes back when RUNOME is removed.
+REPLACED_SCREEN=/var/lib/rdm/replaced
 SCREEN_IS_NEXT="The login screen of RUNOME shows up after the next start of the computer."
 HELP="Installs or updates the RUNOME desktop.
 
@@ -298,6 +301,7 @@ choose_with_openrc() {
     fi
     for screen in $others; do
         as_root rc-update del "$screen" default
+        echo "$screen" | as_root tee "$REPLACED_SCREEN" >/dev/null
     done
     install_file /usr/share/rdm/openrc /etc/init.d/rdm
     for service in dbus elogind rdm; do
@@ -307,9 +311,16 @@ choose_with_openrc() {
 }
 
 choose_with_runit() {
+    services=/var/service
+    begins="The login screen of RUNOME starts in a moment."
+    # The running services have no folder in a system that is not started, such as a container.
+    if [ ! -d "$services" ]; then
+        services=/etc/runit/runsvdir/default
+        begins=$SCREEN_IS_NEXT
+    fi
     others=
     for screen in gdm sddm lightdm lxdm greetd ly; do
-        [ ! -e "/var/service/$screen" ] || others="$others $screen"
+        [ ! -L "$services/$screen" ] || others="$others $screen"
     done
     install_file /usr/share/rdm/runit /etc/sv/rdm/run
     # A change of the login screen works at once here, which would end the session of the user.
@@ -317,14 +328,14 @@ choose_with_runit() {
         say "Your login screen (${others# }) stays. Choose RUNOME there when you log in."
         say "To use the one of RUNOME, log in on a text console and run this as root:"
         for screen in $others; do
-            say "  rm /var/service/$screen"
+            say "  rm $services/$screen"
         done
-        say "  ln -s /etc/sv/rdm /var/service/"
+        say "  ln -s /etc/sv/rdm $services/"
         return
     fi
-    say "The login screen of RUNOME starts in a moment."
+    say "$begins"
     for service in dbus elogind rdm; do
-        [ -e "/var/service/$service" ] || as_root ln -s "/etc/sv/$service" /var/service/
+        [ -L "$services/$service" ] || as_root ln -s "/etc/sv/$service" "$services/"
     done
 }
 
@@ -345,12 +356,13 @@ choose_login_screen() {
         say "Start a session with 'runome-session' after a login on a text console."
         return
     fi
-    used=$(readlink /etc/systemd/system/display-manager.service || true)
-    used=$(basename "${used:-none}" .service)
+    link=$(readlink "$SCREEN_LINK" || true)
+    used=$(basename "${link:-none}" .service)
     if [ "$used" = rdm ]; then
         return
     fi
     if [ "$used" = none ] || [ "$wants_login_screen" = yes ]; then
+        [ -z "$link" ] || echo "$link" | as_root tee "$REPLACED_SCREEN" >/dev/null
         as_root systemctl enable --force rdm.service
         as_root systemctl set-default graphical.target
         say "$SCREEN_IS_NEXT"
@@ -394,18 +406,38 @@ install_runome() {
     fi
 }
 
+# Turns the login screen of RUNOME off and the one that was there before on again.
+restore_login_screen() {
+    before=$(as_root cat "$REPLACED_SCREEN" 2>/dev/null) || before=
+    used=$(readlink "$SCREEN_LINK" || true)
+    if [ "$(basename "${used:-none}")" = rdm.service ]; then
+        as_root systemctl disable rdm.service
+        if [ -e "$before" ]; then
+            as_root ln -s "$before" "$SCREEN_LINK"
+        else
+            before=
+        fi
+    elif has rc-update && [ -e /etc/runlevels/default/rdm ]; then
+        as_root rc-update del rdm default
+        [ -z "$before" ] || as_root rc-update add "$before" default || before=
+    else
+        return
+    fi
+    as_root rm -f "$REPLACED_SCREEN"
+    if [ -n "$before" ]; then
+        say "The login screen $(basename "$before" .service) is back from the next start on."
+    else
+        say "There is no login screen from the next start on. Turn another one on, such as with 'systemctl enable gdm'."
+    fi
+}
+
 remove_runome() {
     [ -f "$SHARE/files" ] || fail "RUNOME is not installed here, or not with this script."
     [ ! -d "$EXTENSION" ] || base=$EXTENSION
-    used=$(readlink /etc/systemd/system/display-manager.service || true)
-    if [ "$(basename "${used:-none}")" = rdm.service ]; then
-        as_root systemctl disable rdm.service
-        say "There is no login screen from the next start on. Enable another one, such as with 'systemctl enable gdm'."
-    fi
-    if has rc-update && [ -e /etc/runlevels/default/rdm ]; then
-        as_root rc-update del rdm default
-    fi
-    [ ! -e /var/service/rdm ] || as_root rm /var/service/rdm
+    restore_login_screen
+    for services in /var/service /etc/runit/runsvdir/default; do
+        [ ! -L "$services/rdm" ] || as_root rm "$services/rdm"
+    done
     : >"$work/nothing"
     cp "$SHARE/files" "$work/files"
     remove_files "$work/files" "$work/nothing"
