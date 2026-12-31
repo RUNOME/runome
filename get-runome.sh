@@ -9,6 +9,8 @@ SHARE=/usr/share/runome
 EXTENSION=/var/lib/extensions/runome
 NEXT_EXTENSION=/var/lib/runome/next
 OLD_EXTENSION=/var/lib/runome/old
+# This file is there while SELinux guards the system.
+SELINUX=/sys/fs/selinux/enforce
 SCREEN_LINK=/etc/systemd/system/display-manager.service
 # Names the login screen that RUNOME replaced, which comes back when RUNOME is removed.
 REPLACED_SCREEN=/var/lib/rdm/replaced
@@ -248,8 +250,11 @@ activate_extension() {
     as_root mkdir -p "$base/usr/lib/extension-release.d" "$(dirname "$EXTENSION")"
     echo "ID=_any" | as_root tee "$base/usr/lib/extension-release.d/extension-release.runome" >/dev/null
     labels=/etc/selinux/targeted/contexts/files/file_contexts
-    if [ -x /usr/sbin/setfiles ] && [ -f "$labels" ]; then
+    if [ -e "$SELINUX" ] && [ -f "$labels" ]; then
         as_root setfiles -F -r "$base" "$labels" "$base"
+        # Own rules would keep the system image from updating its rules, so these two labels are set by hand.
+        as_root chcon -t xdm_exec_t "$base/usr/bin/rdm"
+        as_root chcon -t bin_t "$base/usr/lib/rdm/rdm-session"
     fi
     as_root rm -rf "$OLD_EXTENSION"
     [ ! -d "$EXTENSION" ] || as_root mv "$EXTENSION" "$OLD_EXTENSION"
@@ -288,6 +293,18 @@ add_login_account() {
     as_root chmod 711 /var/lib/rdm
     as_root chown rdm:rdm /var/lib/rdm/greeter
     as_root chmod 700 /var/lib/rdm/greeter
+}
+
+# Lets SELinux know the login screen, which it would stop from starting a session otherwise.
+label_login_screen() {
+    [ -e "$SELINUX" ] || return 0
+    if [ -n "$base" ]; then
+        as_root chcon -R -t xdm_var_lib_t /var/lib/rdm
+        return
+    fi
+    if ! as_root semodule -i /usr/share/rdm/rdm.cil || ! as_root restorecon -RF /usr/bin/rdm /usr/lib/rdm /var/lib/rdm; then
+        say "SELinux did not take the rules of the login screen, so it may refuse to log you in."
+    fi
 }
 
 choose_with_openrc() {
@@ -397,6 +414,7 @@ install_runome() {
     install_login_rules
     [ -z "$base" ] || activate_extension
     add_login_account
+    label_login_screen
     refresh_system
     check_programs
     say "RUNOME $(cat "$SHARE/version") is installed."
@@ -435,6 +453,9 @@ remove_runome() {
     [ -f "$SHARE/files" ] || fail "RUNOME is not installed here, or not with this script."
     [ ! -d "$EXTENSION" ] || base=$EXTENSION
     restore_login_screen
+    if [ -e "$SELINUX" ] && [ -z "$base" ]; then
+        as_root semodule -r rdm 2>/dev/null || true
+    fi
     for services in /var/service /etc/runit/runsvdir/default; do
         [ ! -L "$services/rdm" ] || as_root rm "$services/rdm"
     done
