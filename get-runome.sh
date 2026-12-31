@@ -5,6 +5,10 @@ set -eu
 RELEASES=https://github.com/RUNOME/runome/releases
 OLDEST_GLIBC=2.35
 SHARE=/usr/share/runome
+# Systems with a read-only /usr get RUNOME as an extension, which systemd lays over /usr at every start.
+EXTENSION=/var/lib/extensions/runome
+NEXT_EXTENSION=/var/lib/runome/next
+OLD_EXTENSION=/var/lib/runome/old
 SCREEN_IS_NEXT="The login screen of RUNOME shows up after the next start of the computer."
 HELP="Installs or updates the RUNOME desktop.
 
@@ -73,9 +77,15 @@ check_system() {
     if [ -e /etc/NIXOS ]; then
         fail "NixOS installs programs only from its own packages, and RUNOME has none yet."
     fi
-    if ! as_root sh -c "mkdir -p $SHARE && touch $SHARE/.check && rm $SHARE/.check" 2>/dev/null; then
-        fail "the system folder /usr cannot be changed here, which is usual on systems like Silverblue and SteamOS. RUNOME does not support them yet."
+    if [ ! -e /run/ostree-booted ] &&
+        as_root sh -c "mkdir -p $SHARE && touch $SHARE/.check && rm $SHARE/.check" 2>/dev/null; then
+        return
     fi
+    if [ ! -d /run/systemd/system ] || ! has systemd-sysext; then
+        fail "the system folder /usr cannot be changed here, and systemd-sysext, which could add to it, is missing."
+    fi
+    say "The system folder /usr is read-only here, so RUNOME becomes a system extension."
+    base=$NEXT_EXTENSION
 }
 
 download() {
@@ -176,6 +186,10 @@ install_packages() {
 
 # Lets the system know about changed files, with every tool that is here.
 refresh_system() {
+    if [ -n "$base" ]; then
+        as_root systemctl daemon-reload
+        return
+    fi
     if has glib-compile-schemas; then
         as_root glib-compile-schemas /usr/share/glib-2.0/schemas
     fi
@@ -196,9 +210,50 @@ remove_files() {
     sort "$2" >"$work/new"
     comm -23 "$work/old" "$work/new" | while read -r file; do
         case $file in
-        /usr/* | /etc/pam.d/* | /etc/init.d/rdm | /etc/sv/rdm/run) as_root rm -f "$file" ;;
+        /usr/*) [ -n "$base" ] || as_root rm -f "$file" ;;
+        /etc/pam.d/* | /etc/init.d/rdm | /etc/sv/rdm/run | /etc/systemd/system/rdm.service) as_root rm -f "$file" ;;
         esac
     done
+}
+
+# Copies a file of RUNOME to /etc and lists it, so it goes away with RUNOME.
+install_file() {
+    as_root mkdir -p "$(dirname "$2")"
+    as_root cp "$base$1" "$2"
+    grep -qxF "$2" "$base$SHARE/files" || echo "$2" | as_root tee -a "$base$SHARE/files" >/dev/null
+}
+
+# Adds the library that opens the screen, which a read-only system may lack and cannot install.
+add_seat_library() {
+    for folder in /usr/lib64 /usr/lib; do
+        if [ -d "$folder" ] && [ ! -L "$folder" ]; then
+            break
+        fi
+    done
+    library=$folder/libseat.so.1
+    if [ ! -e "$library" ] || [ -e "$EXTENSION$library" ]; then
+        as_root mkdir -p "$base$folder"
+        as_root cp "$base/usr/lib/runome/libseat.so.1" "$base$library"
+    fi
+}
+
+# Moves the finished extension to its place, so that a failure before leaves the old one alone.
+activate_extension() {
+    add_seat_library
+    # The login screen starts before systemd knows the units of extensions, so its unit is in /etc.
+    install_file /usr/lib/systemd/system/rdm.service /etc/systemd/system/rdm.service
+    as_root mkdir -p "$base/usr/lib/extension-release.d" "$(dirname "$EXTENSION")"
+    echo "ID=_any" | as_root tee "$base/usr/lib/extension-release.d/extension-release.runome" >/dev/null
+    labels=/etc/selinux/targeted/contexts/files/file_contexts
+    if [ -x /usr/sbin/setfiles ] && [ -f "$labels" ]; then
+        as_root setfiles -F -r "$base" "$labels" "$base"
+    fi
+    as_root rm -rf "$OLD_EXTENSION"
+    [ ! -d "$EXTENSION" ] || as_root mv "$EXTENSION" "$OLD_EXTENSION"
+    as_root mv "$base" "$EXTENSION"
+    as_root systemctl enable -q systemd-sysext.service
+    as_root systemd-sysext refresh
+    as_root rm -rf "$OLD_EXTENSION"
 }
 
 # Adds the login rules where this system looks for them.
@@ -209,10 +264,9 @@ install_login_rules() {
             return
         fi
     done
-    sed -n 's,^/usr/lib/pam.d/,,p' "$SHARE/files" >"$work/rules"
+    sed -n 's,^/usr/lib/pam.d/,,p' "$base$SHARE/files" >"$work/rules"
     while read -r rules; do
-        as_root cp "/usr/lib/pam.d/$rules" "/etc/pam.d/$rules"
-        echo "/etc/pam.d/$rules" | as_root tee -a "$SHARE/files" >/dev/null
+        install_file "/usr/lib/pam.d/$rules" "/etc/pam.d/$rules"
     done <"$work/rules"
 }
 
@@ -245,7 +299,7 @@ choose_with_openrc() {
     for screen in $others; do
         as_root rc-update del "$screen" default
     done
-    install_service /usr/share/rdm/openrc /etc/init.d/rdm
+    install_file /usr/share/rdm/openrc /etc/init.d/rdm
     for service in dbus elogind rdm; do
         as_root rc-update add "$service" default
     done
@@ -257,7 +311,7 @@ choose_with_runit() {
     for screen in gdm sddm lightdm lxdm greetd ly; do
         [ ! -e "/var/service/$screen" ] || others="$others $screen"
     done
-    install_service /usr/share/rdm/runit /etc/sv/rdm/run
+    install_file /usr/share/rdm/runit /etc/sv/rdm/run
     # A change of the login screen works at once here, which would end the session of the user.
     if [ -n "$others" ]; then
         say "Your login screen (${others# }) stays. Choose RUNOME there when you log in."
@@ -272,13 +326,6 @@ choose_with_runit() {
     for service in dbus elogind rdm; do
         [ -e "/var/service/$service" ] || as_root ln -s "/etc/sv/$service" /var/service/
     done
-}
-
-# Adds a service file that belongs to RUNOME, so it goes away with it.
-install_service() {
-    as_root mkdir -p "$(dirname "$2")"
-    as_root cp "$1" "$2"
-    grep -qxF "$2" "$SHARE/files" || echo "$2" | as_root tee -a "$SHARE/files" >/dev/null
 }
 
 keep_login_screen() {
@@ -325,7 +372,7 @@ install_runome() {
     cpu=$(processor)
     kind=$(library_kind)
     [ -n "$archive" ] || get_archive
-    if ! install_packages; then
+    if [ -z "$base" ] && ! install_packages; then
         [ ! -s "$work/packages.log" ] || tail -n 5 "$work/packages.log" >&2
         fail "the packages could not be installed. The lines above say why."
     fi
@@ -334,8 +381,9 @@ install_runome() {
     say "Installing RUNOME ..."
     # The shell with the rights of root reads this text, so nothing in it is filled in here.
     # shellcheck disable=SC2016
-    as_root sh -c 'umask 022; tar -C / -xzf "$1"' sh "$archive"
+    as_root sh -c 'umask 022; rm -rf "$3"; mkdir -p "$2"; tar -C "$2" -xzf "$1"' sh "$archive" "$base/" "$NEXT_EXTENSION"
     install_login_rules
+    [ -z "$base" ] || activate_extension
     add_login_account
     refresh_system
     check_programs
@@ -348,6 +396,7 @@ install_runome() {
 
 remove_runome() {
     [ -f "$SHARE/files" ] || fail "RUNOME is not installed here, or not with this script."
+    [ ! -d "$EXTENSION" ] || base=$EXTENSION
     used=$(readlink /etc/systemd/system/display-manager.service || true)
     if [ "$(basename "${used:-none}")" = rdm.service ]; then
         as_root systemctl disable rdm.service
@@ -360,9 +409,18 @@ remove_runome() {
     : >"$work/nothing"
     cp "$SHARE/files" "$work/files"
     remove_files "$work/files" "$work/nothing"
-    for folder in "$SHARE" /usr/lib/rdm /usr/share/rdm /etc/sv/rdm; do
-        [ ! -d "$folder" ] || as_root rmdir "$folder" || say "$folder holds files that are not part of RUNOME, so it stays."
-    done
+    if [ -n "$base" ]; then
+        as_root mkdir -p "$(dirname "$OLD_EXTENSION")"
+        as_root rm -rf "$OLD_EXTENSION"
+        as_root mv "$EXTENSION" "$OLD_EXTENSION"
+        as_root systemd-sysext refresh
+        as_root rm -rf "$(dirname "$OLD_EXTENSION")"
+    else
+        for folder in "$SHARE" /usr/lib/runome /usr/share/licenses/runome /usr/lib/rdm /usr/share/rdm /etc/sv/rdm; do
+            [ ! -d "$folder" ] || as_root rmdir "$folder" ||
+                say "$folder holds files that are not part of RUNOME, so it stays."
+        done
+    fi
     refresh_system
     say "RUNOME is removed. Your files and settings are still there."
 }
@@ -370,6 +428,7 @@ remove_runome() {
 # Everything runs from here, so half a download of this script does nothing.
 main() {
     archive=
+    base=
     version=
     wants_login_screen=no
     action=install_runome

@@ -47,6 +47,18 @@ update_pipewire_headers() {
     cp -r "$headers/spa/include/spa" /usr/include/spa-0.2/
 }
 
+# Writes the licenses of all libraries that become part of the programs into one text.
+collect_licenses() {
+    cargo_home=${CARGO_HOME:-$HOME/.cargo}
+    find "$cargo_home/registry/src" "$cargo_home/git/checkouts" -maxdepth 3 -type f \
+        \( -iname 'licen[cs]e*' -o -iname 'copying*' -o -iname 'copyright*' -o -iname 'notice*' \) | sort |
+        while read -r file; do
+            folder=$(dirname "$file")
+            printf '\n== %s/%s\n\n' "$(basename "$folder")" "$(basename "$file")"
+            cat "$file"
+        done
+}
+
 # Tells systems with the C library of Alpine from all others.
 library_kind() {
     if [ -f /etc/alpine-release ]; then
@@ -79,7 +91,15 @@ for program in $PROGRAMS; do
 done
 find "$tree/usr/bin" "$tree/usr/lib/rdm" -type f -exec strip {} +
 
-mkdir -p "$tree/usr/share/runome"
+if [ "$kind" = glibc ]; then
+    # Systems with a read-only /usr cannot install this library, so it comes along for them.
+    library=$(ldconfig -p | sed -n 's/.*libseat\.so\.1 .* => //p' | head -n 1)
+    install -Dm755 "$library" "$tree/usr/lib/runome/libseat.so.1"
+    install -Dm644 /usr/share/doc/libseat1/copyright "$tree/usr/share/licenses/runome/libseat"
+fi
+
+mkdir -p "$tree/usr/share/runome" "$tree/usr/share/licenses/runome"
+collect_licenses | gzip -9n >"$tree/usr/share/licenses/runome/libraries.gz"
 echo "$version" >"$tree/usr/share/runome/version"
 (cd "$tree" && find . -type f | sed 's/^\.//' | sort) >"$output/files"
 echo /usr/share/runome/files >>"$output/files"

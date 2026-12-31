@@ -4,7 +4,7 @@ set -eu
 archives=$1
 installer=$(dirname "$0")/get-runome.sh
 kind=glibc
-[ ! -f /etc/alpine-release ] || kind=musl
+! ls /lib/ld-musl-* >/dev/null 2>&1 || kind=musl
 archive=$(ls "$archives"/runome-*-"$(uname -m)-$kind.tar.gz")
 
 sh "$installer" --archive "$archive"
