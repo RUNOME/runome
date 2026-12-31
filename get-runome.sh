@@ -488,7 +488,8 @@ main() {
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
     $action
+    # Nothing after this function is read, so a change of this file during the run does no harm.
+    exit 0
 }
 
-# The end is on the same line, so a change of this file during the run does no harm.
-main "$@"; exit
+main "$@"
