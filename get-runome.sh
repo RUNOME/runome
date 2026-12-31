@@ -137,14 +137,14 @@ install_packages() {
     skipped=
     # shellcheck disable=SC2086
     if has pacman; then
-        needed="libinput libxkbcommon seatd mesa pam libpipewire xkeyboard-config dbus polkit adwaita-fonts tzdata"
+        needed="libinput libxkbcommon seatd mesa wayland pam libpipewire xkeyboard-config dbus polkit adwaita-fonts tzdata"
         useful="xorg-xwayland pipewire wireplumber pipewire-pulse xdg-desktop-portal-gtk gsettings-desktop-schemas dconf
             adwaita-icon-theme noto-fonts sound-theme-freedesktop upower bluez gvfs hunspell-en_us hwdata"
         as_root pacman -Sy --needed --noconfirm $needed || return 1
         install_useful as_root pacman -S --needed --noconfirm
     elif has apt-get; then
         needed="libinput10 libxkbcommon0 libseat1 libgbm1 libegl1 libgles2 libgl1-mesa-dri libudev1 libpam0g
-            libpipewire-0.3-0 xkb-data dbus-user-session libpam-systemd polkitd fonts-inter fonts-noto-mono tzdata"
+            libwayland-server0 libpipewire-0.3-0 xkb-data dbus-user-session libpam-systemd polkitd fonts-inter fonts-noto-mono tzdata"
         useful="xwayland pipewire wireplumber pipewire-pulse xdg-desktop-portal-gtk gsettings-desktop-schemas dconf-cli
             libglib2.0-bin adwaita-icon-theme fonts-noto-core sound-theme-freedesktop upower bluez gvfs-backends
             hunspell-en-us pkexec"
@@ -153,7 +153,7 @@ install_packages() {
         install_useful as_root env DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends
     elif has dnf; then
         needed="libinput libxkbcommon libseat mesa-libgbm mesa-libEGL mesa-libGLES mesa-dri-drivers systemd-libs
-            systemd-pam pam pipewire-libs xkeyboard-config dbus-daemon polkit adwaita-sans-fonts adwaita-mono-fonts tzdata"
+            libwayland-server systemd-pam pam pipewire-libs xkeyboard-config dbus-daemon polkit adwaita-sans-fonts adwaita-mono-fonts tzdata"
         useful="xorg-x11-server-Xwayland pipewire wireplumber pipewire-pulseaudio xdg-desktop-portal-gtk
             gsettings-desktop-schemas dconf glib2 adwaita-icon-theme google-noto-sans-fonts sound-theme-freedesktop
             upower bluez gvfs hunspell-en-US hwdata"
@@ -161,7 +161,7 @@ install_packages() {
         install_useful as_root dnf install -qy --setopt=install_weak_deps=False
     elif has zypper; then
         needed="libinput10 libxkbcommon0 libseat1 libgbm1 Mesa-libEGL1 Mesa-libGLESv2-2 Mesa-dri libudev1 pam
-            libpipewire-0_3-0 xkeyboard-config dbus-1 systemd polkit adwaita-fonts timezone"
+            libwayland-server0 libpipewire-0_3-0 xkeyboard-config dbus-1 systemd polkit adwaita-fonts timezone"
         useful="xwayland pipewire wireplumber pipewire-pulseaudio xdg-desktop-portal-gtk gsettings-desktop-schemas
             dconf glib2-tools adwaita-icon-theme google-noto-sans-fonts sound-theme-freedesktop upower bluez gvfs
             myspell-en_US hwdata"
@@ -169,14 +169,14 @@ install_packages() {
         install_useful as_root zypper -q --non-interactive install --no-recommends
     elif has apk; then
         needed="libinput-libs libxkbcommon libseat mesa-gbm mesa-egl mesa-gles mesa-dri-gallium linux-pam
-            util-linux-login pipewire-libs libgcc xkeyboard-config dbus elogind polkit-elogind adwaita-fonts tzdata"
+            wayland-libs-server util-linux-login pipewire-libs libgcc xkeyboard-config dbus elogind polkit-elogind adwaita-fonts tzdata"
         useful="xwayland pipewire wireplumber pipewire-pulse xdg-desktop-portal-gtk gsettings-desktop-schemas dconf glib
             adwaita-icon-theme font-noto sound-theme-freedesktop upower bluez gvfs hunspell-en hwdata-pci"
         as_root apk add -q $needed || return 1
         install_useful as_root apk add -q
     elif has xbps-install; then
         needed="libinput libxkbcommon libseat libgbm libEGL libGLES mesa-dri eudev-libudev pam libpipewire libgcc
-            xkeyboard-config dbus elogind polkit adwaita-fonts tzdata"
+            wayland xkeyboard-config dbus elogind polkit adwaita-fonts tzdata"
         useful="xorg-server-xwayland pipewire wireplumber xdg-desktop-portal-gtk gsettings-desktop-schemas dconf glib
             adwaita-icon-theme noto-fonts-ttf sound-theme-freedesktop upower bluez gvfs hunspell-en_US hwids"
         as_root xbps-install -Sy $needed || return 1
@@ -393,6 +393,11 @@ check_programs() {
     missing=$(for program in rdm runome-session runome-shell rnautilus; do
         ldd "/usr/bin/$program" 2>&1 | sed -n 's/^[[:space:]]*\([^ ]*\) => not found.*/\1/p'
     done | sort -u | tr '\n' ' ')
+    # The desktop loads these while it runs, so they are not in the list of its file.
+    for library in libwayland-server.so.0 libEGL.so.1; do
+        [ -n "$(find /lib/ /lib64/ /usr/lib/ /usr/lib64/ -maxdepth 2 -name "$library" 2>/dev/null)" ] ||
+            missing="$missing$library "
+    done
     [ -z "$missing" ] || fail "RUNOME is installed, but these libraries are missing: $missing"
 }
 
