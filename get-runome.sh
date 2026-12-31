@@ -463,11 +463,11 @@ main() {
     base=
     version=
     wants_login_screen=no
-    action=install_runome
+    wants_removal=no
     while [ $# -gt 0 ]; do
         case $1 in
         --login-screen) wants_login_screen=yes ;;
-        --remove) action=remove_runome ;;
+        --remove) wants_removal=yes ;;
         --version | --archive)
             [ $# -gt 1 ] || fail "$1 needs a value, see --help"
             if [ "$1" = --version ]; then
@@ -487,7 +487,11 @@ main() {
     done
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
-    $action
+    if [ "$wants_removal" = yes ]; then
+        remove_runome
+    else
+        install_runome
+    fi
     # Nothing after this function is read, so a change of this file during the run does no harm.
     exit 0
 }
