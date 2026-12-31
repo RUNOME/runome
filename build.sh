@@ -24,7 +24,8 @@ install_tools() {
             libwayland-dev libxkbcommon-dev
     else
         apk add --no-cache build-base ca-certificates clang-dev curl git pkgconf \
-            eudev-dev libinput-dev libseat-dev libxkbcommon-dev linux-pam-dev mesa-dev pipewire-dev tar wayland-dev
+            eudev-dev libinput-dev libseat-dev libxkbcommon-dev linux-pam-dev mesa-dev mimalloc2 pipewire-dev tar \
+            wayland-dev
     fi
 }
 
@@ -78,6 +79,8 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$output/target-$kind}"
 if [ "$kind" = musl ]; then
     # Graphics drivers are loaded while a program runs, which a static program cannot do.
     export RUSTFLAGS="-C target-feature=-crt-static"
+    # The compiler takes much longer with the memory functions of Alpine, which let only one thread in at a time.
+    export LD_PRELOAD=/usr/lib/libmimalloc.so.2
 fi
 
 name="runome-$version-$(uname -m)-$kind"
