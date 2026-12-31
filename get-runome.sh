@@ -196,7 +196,8 @@ refresh_system() {
         return
     fi
     if has glib-compile-schemas; then
-        as_root glib-compile-schemas /usr/share/glib-2.0/schemas
+        # It warns about old names in the schemas of other programs, which says nothing about RUNOME.
+        as_root glib-compile-schemas /usr/share/glib-2.0/schemas 2>"$work/schemas.log" || cat "$work/schemas.log" >&2
     fi
     if has update-desktop-database; then
         as_root update-desktop-database -q /usr/share/applications
@@ -320,6 +321,10 @@ choose_with_openrc() {
         as_root rc-update del "$screen" default
         echo "$screen" | as_root tee "$REPLACED_SCREEN" >/dev/null
     done
+    if [ ! -e /etc/runlevels/sysinit/udev ] && has setup-devd; then
+        say "Turning on udev, which finds screens, keyboards and mice."
+        as_root setup-devd udev >"$work/devices.log" 2>&1 || tail -n 5 "$work/devices.log" >&2
+    fi
     install_file /usr/share/rdm/openrc /etc/init.d/rdm
     for service in dbus elogind rdm; do
         as_root rc-update add "$service" default
