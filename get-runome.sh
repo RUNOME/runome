@@ -83,7 +83,7 @@ check_system() {
         fail "NixOS installs programs only from its own packages, and RUNOME has none yet."
     fi
     if [ ! -e /run/ostree-booted ] &&
-        as_root sh -c "mkdir -p $SHARE && touch $SHARE/.check && rm $SHARE/.check" 2>/dev/null; then
+        as_root sh -c "mkdir -p $SHARE && touch $SHARE/.check && rm $SHARE/.check && { rmdir $SHARE || :; }" 2>/dev/null; then
         return
     fi
     if [ ! -d /run/systemd/system ] || ! has systemd-sysext; then
