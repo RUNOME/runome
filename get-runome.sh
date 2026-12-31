@@ -1,0 +1,400 @@
+#!/bin/sh
+# Installs, updates or removes the whole RUNOME desktop.
+set -eu
+
+RELEASES=https://github.com/RUNOME/runome/releases
+OLDEST_GLIBC=2.35
+SHARE=/usr/share/runome
+SCREEN_IS_NEXT="The login screen of RUNOME shows up after the next start of the computer."
+HELP="Installs or updates the RUNOME desktop.
+
+Usage: get-runome.sh [options]
+
+  --login-screen       Use the login screen of RUNOME instead of the one that is there
+  --version VERSION    Install this version instead of the newest one, such as 0.1.0
+  --archive FILE       Install a release archive from this computer, without a download
+  --remove             Remove RUNOME again
+  --help               Show this text"
+
+say() {
+    printf '%s\n' "$*"
+}
+
+fail() {
+    printf 'RUNOME: %s\n' "$*" >&2
+    exit 1
+}
+
+has() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+as_root() {
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@"
+    elif has sudo; then
+        sudo "$@"
+    elif has doas; then
+        doas "$@"
+    else
+        fail "this needs the rights of root, and neither sudo nor doas is here. Run it as root."
+    fi
+}
+
+processor() {
+    case $(uname -m) in
+    x86_64 | amd64) echo x86_64 ;;
+    aarch64 | arm64) echo aarch64 ;;
+    *) fail "there is no build for the processor $(uname -m), only for x86_64 and aarch64." ;;
+    esac
+}
+
+is_older() {
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
+}
+
+# Tells which of the two builds fits the C library of this system.
+library_kind() {
+    glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | cut -d ' ' -f 2) || glibc=
+    if [ -n "$glibc" ]; then
+        if is_older "$glibc" "$OLDEST_GLIBC"; then
+            fail "this system has glibc $glibc, and RUNOME needs $OLDEST_GLIBC or newer. A newer release of the distro has it."
+        fi
+        echo glibc
+    elif ls /lib/ld-musl-* >/dev/null 2>&1; then
+        echo musl
+    else
+        fail "the C library of this system is not known."
+    fi
+}
+
+check_system() {
+    [ "$(uname -s)" = Linux ] || fail "this works only on Linux."
+    if [ -e /etc/NIXOS ]; then
+        fail "NixOS installs programs only from its own packages, and RUNOME has none yet."
+    fi
+    if ! as_root sh -c "mkdir -p $SHARE && touch $SHARE/.check && rm $SHARE/.check" 2>/dev/null; then
+        fail "the system folder /usr cannot be changed here, which is usual on systems like Silverblue and SteamOS. RUNOME does not support them yet."
+    fi
+}
+
+download() {
+    if has curl; then
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$2" "$1"
+    elif has wget; then
+        wget -q -O "$2" "$1"
+    else
+        fail "neither curl nor wget is here."
+    fi
+}
+
+# Gets the archive for this computer and checks that it arrived as it was published.
+get_archive() {
+    if [ -n "$version" ]; then
+        place=$RELEASES/download/v$version
+    else
+        place=$RELEASES/latest/download
+    fi
+    say "Downloading RUNOME ..."
+    download "$place/SHA256SUMS" "$work/SHA256SUMS" || fail "the release was not found at $place"
+    name=$(sed -n "s/^[0-9a-f]*  \(runome-.*-$cpu-$kind\.tar\.gz\)\$/\1/p" "$work/SHA256SUMS")
+    [ -n "$name" ] || fail "this release has no build for $cpu with $kind."
+    download "$place/$name" "$work/$name" || fail "the download of $name failed."
+    grep -F "  $name" "$work/SHA256SUMS" >"$work/expected"
+    (cd "$work" && sha256sum -c expected >/dev/null) || fail "$name is damaged, so nothing was installed. Try again."
+    archive=$work/$name
+}
+
+# Installs packages, and those that fail one by one so that the others still arrive.
+install_useful() {
+    say "Installing packages for sound, thumbnails and other extras, which can take a few minutes ..."
+    # The names never hold spaces, so they are split here on purpose.
+    # shellcheck disable=SC2086
+    if ! "$@" $useful >"$work/packages.log" 2>&1; then
+        for package in $useful; do
+            "$@" "$package" >"$work/packages.log" 2>&1 || skipped="$skipped $package"
+        done
+    fi
+}
+
+install_packages() {
+    say "Installing the packages RUNOME needs ..."
+    skipped=
+    # shellcheck disable=SC2086
+    if has pacman; then
+        needed="libinput libxkbcommon seatd mesa pam libpipewire xkeyboard-config dbus polkit adwaita-fonts tzdata"
+        useful="xorg-xwayland pipewire wireplumber pipewire-pulse xdg-desktop-portal-gtk gsettings-desktop-schemas dconf
+            adwaita-icon-theme noto-fonts sound-theme-freedesktop upower bluez gvfs hunspell-en_us hwdata"
+        as_root pacman -Sy --needed --noconfirm $needed || return 1
+        install_useful as_root pacman -S --needed --noconfirm
+    elif has apt-get; then
+        needed="libinput10 libxkbcommon0 libseat1 libgbm1 libegl1 libgles2 libgl1-mesa-dri libudev1 libpam0g
+            libpipewire-0.3-0 xkb-data dbus-user-session libpam-systemd polkitd fonts-inter fonts-noto-mono tzdata"
+        useful="xwayland pipewire wireplumber pipewire-pulse xdg-desktop-portal-gtk gsettings-desktop-schemas dconf-cli
+            libglib2.0-bin adwaita-icon-theme fonts-noto-core sound-theme-freedesktop upower bluez gvfs-backends
+            hunspell-en-us pkexec"
+        as_root apt-get update -q >"$work/packages.log" 2>&1 || return 1
+        as_root env DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends $needed || return 1
+        install_useful as_root env DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends
+    elif has dnf; then
+        needed="libinput libxkbcommon libseat mesa-libgbm mesa-libEGL mesa-libGLES mesa-dri-drivers systemd-libs
+            systemd-pam pam pipewire-libs xkeyboard-config dbus-daemon polkit adwaita-sans-fonts adwaita-mono-fonts tzdata"
+        useful="xorg-x11-server-Xwayland pipewire wireplumber pipewire-pulseaudio xdg-desktop-portal-gtk
+            gsettings-desktop-schemas dconf glib2 adwaita-icon-theme google-noto-sans-fonts sound-theme-freedesktop
+            upower bluez gvfs hunspell-en-US hwdata"
+        as_root dnf install -qy --setopt=install_weak_deps=False $needed || return 1
+        install_useful as_root dnf install -qy --setopt=install_weak_deps=False
+    elif has zypper; then
+        needed="libinput10 libxkbcommon0 libseat1 libgbm1 Mesa-libEGL1 Mesa-libGLESv2-2 Mesa-dri libudev1 pam
+            libpipewire-0_3-0 xkeyboard-config dbus-1 systemd polkit adwaita-fonts timezone"
+        useful="xwayland pipewire wireplumber pipewire-pulseaudio xdg-desktop-portal-gtk gsettings-desktop-schemas
+            dconf glib2-tools adwaita-icon-theme google-noto-sans-fonts sound-theme-freedesktop upower bluez gvfs
+            myspell-en_US hwdata"
+        as_root zypper -q --non-interactive install --no-recommends $needed || return 1
+        install_useful as_root zypper -q --non-interactive install --no-recommends
+    elif has apk; then
+        needed="libinput-libs libxkbcommon libseat mesa-gbm mesa-egl mesa-gles mesa-dri-gallium linux-pam
+            util-linux-login pipewire-libs libgcc xkeyboard-config dbus elogind polkit-elogind adwaita-fonts tzdata"
+        useful="xwayland pipewire wireplumber pipewire-pulse xdg-desktop-portal-gtk gsettings-desktop-schemas dconf glib
+            adwaita-icon-theme font-noto sound-theme-freedesktop upower bluez gvfs hunspell-en hwdata-pci"
+        as_root apk add -q $needed || return 1
+        install_useful as_root apk add -q
+    elif has xbps-install; then
+        needed="libinput libxkbcommon libseat libgbm libEGL libGLES mesa-dri eudev-libudev pam libpipewire libgcc
+            xkeyboard-config dbus elogind polkit adwaita-fonts tzdata"
+        useful="xorg-server-xwayland pipewire wireplumber xdg-desktop-portal-gtk gsettings-desktop-schemas dconf glib
+            adwaita-icon-theme noto-fonts-ttf sound-theme-freedesktop upower bluez gvfs hunspell-en_US hwids"
+        as_root xbps-install -Sy $needed || return 1
+        install_useful as_root xbps-install -y
+    else
+        say "The package manager of this distro is not known, so only the programs are installed."
+    fi
+    if [ -n "$skipped" ]; then
+        say "These packages are not here, and what they do is missing in RUNOME:$skipped"
+    fi
+}
+
+# Lets the system know about changed files, with every tool that is here.
+refresh_system() {
+    if has glib-compile-schemas; then
+        as_root glib-compile-schemas /usr/share/glib-2.0/schemas
+    fi
+    if has update-desktop-database; then
+        as_root update-desktop-database -q /usr/share/applications
+    fi
+    if has gtk-update-icon-cache; then
+        as_root gtk-update-icon-cache -qf /usr/share/icons/hicolor
+    fi
+    if [ -d /run/systemd/system ]; then
+        as_root systemctl daemon-reload
+    fi
+}
+
+# Removes the files in the first list that are not in the second one.
+remove_files() {
+    sort "$1" >"$work/old"
+    sort "$2" >"$work/new"
+    comm -23 "$work/old" "$work/new" | while read -r file; do
+        case $file in
+        /usr/* | /etc/pam.d/* | /etc/init.d/rdm | /etc/sv/rdm/run) as_root rm -f "$file" ;;
+        esac
+    done
+}
+
+# Adds the login rules where this system looks for them.
+install_login_rules() {
+    for library in /lib/libpam.so.0 /usr/lib/libpam.so.0 /lib64/libpam.so.0 /usr/lib64/libpam.so.0 \
+        /lib/*-linux-gnu/libpam.so.0 /usr/lib/*-linux-gnu/libpam.so.0; do
+        if [ -e "$library" ] && grep -q /usr/lib/pam.d "$library"; then
+            return
+        fi
+    done
+    sed -n 's,^/usr/lib/pam.d/,,p' "$SHARE/files" >"$work/rules"
+    while read -r rules; do
+        as_root cp "/usr/lib/pam.d/$rules" "/etc/pam.d/$rules"
+        echo "/etc/pam.d/$rules" | as_root tee -a "$SHARE/files" >/dev/null
+    done <"$work/rules"
+}
+
+add_login_account() {
+    if has systemd-sysusers; then
+        as_root systemd-sysusers rdm.conf
+    elif ! id rdm >/dev/null 2>&1; then
+        if has useradd; then
+            as_root useradd --system --user-group --home-dir /var/lib/rdm/greeter --shell /sbin/nologin rdm
+        else
+            as_root addgroup -S rdm
+            as_root adduser -S -D -H -h /var/lib/rdm/greeter -s /sbin/nologin -G rdm rdm
+        fi
+    fi
+    as_root mkdir -p /var/lib/rdm/greeter
+    as_root chmod 711 /var/lib/rdm
+    as_root chown rdm:rdm /var/lib/rdm/greeter
+    as_root chmod 700 /var/lib/rdm/greeter
+}
+
+choose_with_openrc() {
+    others=
+    for screen in gdm sddm lightdm lxdm greetd ly display-manager; do
+        [ ! -e "/etc/runlevels/default/$screen" ] || others="$others $screen"
+    done
+    if [ -n "$others" ] && [ "$wants_login_screen" = no ]; then
+        keep_login_screen "$others"
+        return
+    fi
+    for screen in $others; do
+        as_root rc-update del "$screen" default
+    done
+    install_service /usr/share/rdm/openrc /etc/init.d/rdm
+    for service in dbus elogind rdm; do
+        as_root rc-update add "$service" default
+    done
+    say "$SCREEN_IS_NEXT"
+}
+
+choose_with_runit() {
+    others=
+    for screen in gdm sddm lightdm lxdm greetd ly; do
+        [ ! -e "/var/service/$screen" ] || others="$others $screen"
+    done
+    install_service /usr/share/rdm/runit /etc/sv/rdm/run
+    # A change of the login screen works at once here, which would end the session of the user.
+    if [ -n "$others" ]; then
+        say "Your login screen (${others# }) stays. Choose RUNOME there when you log in."
+        say "To use the one of RUNOME, log in on a text console and run this as root:"
+        for screen in $others; do
+            say "  rm /var/service/$screen"
+        done
+        say "  ln -s /etc/sv/rdm /var/service/"
+        return
+    fi
+    say "The login screen of RUNOME starts in a moment."
+    for service in dbus elogind rdm; do
+        [ -e "/var/service/$service" ] || as_root ln -s "/etc/sv/$service" /var/service/
+    done
+}
+
+# Adds a service file that belongs to RUNOME, so it goes away with it.
+install_service() {
+    as_root mkdir -p "$(dirname "$2")"
+    as_root cp "$1" "$2"
+    grep -qxF "$2" "$SHARE/files" || echo "$2" | as_root tee -a "$SHARE/files" >/dev/null
+}
+
+keep_login_screen() {
+    say "Your login screen (${1# }) stays. Choose RUNOME there when you log in."
+    say "To use the one of RUNOME too, run this again with --login-screen."
+}
+
+# Shows the login screen of RUNOME if there is none yet or the user wants it.
+choose_login_screen() {
+    if [ -d /run/openrc ]; then
+        choose_with_openrc
+        return
+    elif [ -d /etc/sv ] && has sv; then
+        choose_with_runit
+        return
+    elif ! has systemctl; then
+        say "Start a session with 'runome-session' after a login on a text console."
+        return
+    fi
+    used=$(readlink /etc/systemd/system/display-manager.service || true)
+    used=$(basename "${used:-none}" .service)
+    if [ "$used" = rdm ]; then
+        return
+    fi
+    if [ "$used" = none ] || [ "$wants_login_screen" = yes ]; then
+        as_root systemctl enable --force rdm.service
+        as_root systemctl set-default graphical.target
+        say "$SCREEN_IS_NEXT"
+    else
+        keep_login_screen "$used"
+    fi
+}
+
+# Names the libraries that a program looks for and that this system does not have.
+check_programs() {
+    missing=$(for program in rdm runome-session runome-shell rnautilus; do
+        ldd "/usr/bin/$program" 2>&1 | sed -n 's/^[[:space:]]*\([^ ]*\) => not found.*/\1/p'
+    done | sort -u | tr '\n' ' ')
+    [ -z "$missing" ] || fail "RUNOME is installed, but these libraries are missing: $missing"
+}
+
+install_runome() {
+    check_system
+    cpu=$(processor)
+    kind=$(library_kind)
+    [ -n "$archive" ] || get_archive
+    if ! install_packages; then
+        [ ! -s "$work/packages.log" ] || tail -n 5 "$work/packages.log" >&2
+        fail "the packages could not be installed. The lines above say why."
+    fi
+    tar -xzOf "$archive" .$SHARE/files >"$work/files" || fail "$archive is not a release of RUNOME."
+    [ ! -f "$SHARE/files" ] || remove_files "$SHARE/files" "$work/files"
+    say "Installing RUNOME ..."
+    as_root sh -c 'umask 022; tar -C / -xzf "$1"' sh "$archive"
+    install_login_rules
+    add_login_account
+    refresh_system
+    check_programs
+    say "RUNOME $(cat "$SHARE/version") is installed."
+    choose_login_screen
+    if [ -d /run/systemd/system ] && ! systemctl is-active -q NetworkManager; then
+        say "The network page of the settings needs NetworkManager, which is not running here."
+    fi
+}
+
+remove_runome() {
+    [ -f "$SHARE/files" ] || fail "RUNOME is not installed here, or not with this script."
+    used=$(readlink /etc/systemd/system/display-manager.service || true)
+    if [ "$(basename "${used:-none}")" = rdm.service ]; then
+        as_root systemctl disable rdm.service
+        say "There is no login screen from the next start on. Enable another one, such as with 'systemctl enable gdm'."
+    fi
+    if has rc-update && [ -e /etc/runlevels/default/rdm ]; then
+        as_root rc-update del rdm default
+    fi
+    [ ! -e /var/service/rdm ] || as_root rm /var/service/rdm
+    : >"$work/nothing"
+    cp "$SHARE/files" "$work/files"
+    remove_files "$work/files" "$work/nothing"
+    for folder in "$SHARE" /usr/lib/rdm /usr/share/rdm /etc/sv/rdm; do
+        [ ! -d "$folder" ] || as_root rmdir "$folder" || say "$folder holds files that are not part of RUNOME, so it stays."
+    done
+    refresh_system
+    say "RUNOME is removed. Your files and settings are still there."
+}
+
+# Everything runs from here, so half a download of this script does nothing.
+main() {
+    archive=
+    version=
+    wants_login_screen=no
+    action=install_runome
+    while [ $# -gt 0 ]; do
+        case $1 in
+        --login-screen) wants_login_screen=yes ;;
+        --remove) action=remove_runome ;;
+        --version | --archive)
+            [ $# -gt 1 ] || fail "$1 needs a value, see --help"
+            if [ "$1" = --version ]; then
+                version=${2#v}
+            else
+                archive=$2
+            fi
+            shift
+            ;;
+        --help | -h)
+            say "$HELP"
+            exit 0
+            ;;
+        *) fail "the option $1 is not known, see --help" ;;
+        esac
+        shift
+    done
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    $action
+}
+
+main "$@"

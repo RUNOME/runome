@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # A run by hand builds everything from main and publishes nothing.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        image: ["ubuntu:22.04", "alpine:3.25"]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get the sources of all programs
+        run: |
+          mkdir sources output
+          for name in rtk rlibadwaita rmutter rdm rnautilus runome-console runome-control-center runome-session \
+              runome-settings-daemon runome-shell runome-text-editor; do
+            git clone -q --depth 1 --branch "$GITHUB_REF_NAME" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY_OWNER/$name" "sources/$name"
+          done
+      - name: Build the archive
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' sources/runome-session/Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag $GITHUB_REF_NAME does not fit version $version"
+            exit 1
+          fi
+          docker run --rm -v "$PWD:/work:ro" -v "$PWD/sources:/src" -v "$PWD/output:/out" -e CARGO_TERM_PROGRESS_WHEN=never "$IMAGE" \
+            sh /work/build.sh /src /out "$version"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runome-${{ matrix.runner }}-${{ strategy.job-index }}
+          path: output/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  try:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - "ubuntu:22.04"
+          - "ubuntu:24.04"
+          - "debian:12"
+          - "debian:13"
+          - "fedora:latest"
+          - "opensuse/tumbleweed:latest"
+          - "archlinux:latest"
+          - "alpine:3.25"
+          - "ghcr.io/void-linux/void-glibc-full:latest"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: archives
+          merge-multiple: true
+      - name: Install and remove RUNOME
+        run: docker run --rm -v "$PWD:/work:ro" "$IMAGE" sh /work/try.sh /work/archives
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [build, try]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: archives
+          merge-multiple: true
+      - name: List the checksums
+        run: |
+          cp get-runome.sh archives/
+          cd archives
+          sha256sum -- * > SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: archives/*
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "RUNOME ${GITHUB_REF_NAME#v}" --notes-file notes.txt archives/*

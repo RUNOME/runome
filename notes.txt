@@ -1,0 +1,7 @@
+Install or update the whole desktop:
+
+```
+curl -fsSL https://github.com/RUNOME/runome/releases/latest/download/get-runome.sh | sh
+```
+
+The archives hold the programs for x86_64 and aarch64, with glibc 2.35 or newer or with musl. SHA256SUMS lists their checksums, which the installer compares.

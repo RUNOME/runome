@@ -1,0 +1,74 @@
+#!/bin/sh
+# Builds every program of RUNOME and collects them in one archive, inside a container of an old distro.
+set -eu
+RUST_VERSION=1.100.0
+PROGRAMS="rdm runome-session runome-settings-daemon runome-shell runome-control-center rnautilus runome-console runome-text-editor"
+
+if [ $# -ne 3 ]; then
+    echo "usage: ./build.sh SOURCES OUTPUT VERSION" >&2
+    exit 2
+fi
+sources=$1
+output=$2
+version=$3
+
+install_tools() {
+    if command -v apt-get >/dev/null; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -q
+        apt-get install -qy --no-install-recommends build-essential ca-certificates clang curl git pkg-config \
+            libegl-dev libgbm-dev libinput-dev libpam0g-dev libpipewire-0.3-dev libseat-dev libsystemd-dev libudev-dev \
+            libwayland-dev libxkbcommon-dev
+    else
+        apk add --no-cache build-base ca-certificates clang-dev curl git pkgconf \
+            eudev-dev libinput-dev libseat-dev libxkbcommon-dev linux-pam-dev mesa-dev pipewire-dev tar wayland-dev
+    fi
+}
+
+install_rust() {
+    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs |
+        sh -s -- -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION"
+}
+
+# Tells systems with the C library of Alpine from all others.
+library_kind() {
+    if [ -f /etc/alpine-release ]; then
+        echo musl
+    else
+        echo glibc
+    fi
+}
+
+install_tools
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+command -v cargo >/dev/null || install_rust
+
+kind=$(library_kind)
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$output/target-$kind}"
+if [ "$kind" = musl ]; then
+    # Graphics drivers are loaded while a program runs, which a static program cannot do.
+    export RUSTFLAGS="-C target-feature=-crt-static"
+fi
+
+name="runome-$version-$(uname -m)-$kind"
+tree="$output/$name"
+rm -rf "$tree"
+mkdir -p "$tree"
+for program in $PROGRAMS; do
+    echo "== $program"
+    (cd "$sources/$program" && cargo build --release --locked)
+    DESTDIR="$tree" CARGO_TARGET_DIR="$CARGO_TARGET_DIR" "$sources/$program/install.sh"
+done
+find "$tree/usr/bin" "$tree/usr/lib/rdm" -type f -exec strip {} +
+
+mkdir -p "$tree/usr/share/runome"
+echo "$version" >"$tree/usr/share/runome/version"
+(cd "$tree" && find . -type f | sed 's/^\.//' | sort) >"$output/files"
+echo /usr/share/runome/files >>"$output/files"
+mv "$output/files" "$tree/usr/share/runome/files"
+# Without entries for folders, those of the system keep their owners and rights.
+sed 's/^/./' "$tree/usr/share/runome/files" >"$output/names"
+tar -C "$tree" --owner=0 --group=0 --numeric-owner -T "$output/names" -czf "$output/$name.tar.gz"
+rm "$output/names"
+rm -rf "$tree"
+echo "$output/$name.tar.gz"
