@@ -490,4 +490,5 @@ main() {
     $action
 }
 
-main "$@"
+# The end is on the same line, so a change of this file during the run does no harm.
+main "$@"; exit
