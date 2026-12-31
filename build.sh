@@ -2,6 +2,9 @@
 # Builds every program of RUNOME and collects them in one archive, inside a container of an old distro.
 set -eu
 RUST_VERSION=1.100.0
+# Ubuntu 22.04 has older headers than the bindings of PipeWire need, while its library itself is new enough.
+PIPEWIRE_HEADERS=0.3.65
+PIPEWIRE_COMMIT=9558a5d5e0360d8af822431c76ee858a8c7495ac
 PROGRAMS="rdm runome-session runome-settings-daemon runome-shell runome-control-center rnautilus runome-console runome-text-editor"
 
 if [ $# -ne 3 ]; then
@@ -30,6 +33,20 @@ install_rust() {
         sh -s -- -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION"
 }
 
+update_pipewire_headers() {
+    if pkg-config --atleast-version="$PIPEWIRE_HEADERS" libpipewire-0.3; then
+        return
+    fi
+    headers=$(mktemp -d)
+    git -c advice.detachedHead=false clone -q --depth 1 --branch "$PIPEWIRE_HEADERS" \
+        https://github.com/PipeWire/pipewire "$headers"
+    if [ "$(git -C "$headers" rev-parse HEAD)" != "$PIPEWIRE_COMMIT" ]; then
+        echo "The PipeWire sources are not the expected ones." >&2
+        exit 1
+    fi
+    cp -r "$headers/spa/include/spa" /usr/include/spa-0.2/
+}
+
 # Tells systems with the C library of Alpine from all others.
 library_kind() {
     if [ -f /etc/alpine-release ]; then
@@ -42,6 +59,7 @@ library_kind() {
 install_tools
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 command -v cargo >/dev/null || install_rust
+update_pipewire_headers
 
 kind=$(library_kind)
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$output/target-$kind}"

@@ -332,6 +332,8 @@ install_runome() {
     tar -xzOf "$archive" .$SHARE/files >"$work/files" || fail "$archive is not a release of RUNOME."
     [ ! -f "$SHARE/files" ] || remove_files "$SHARE/files" "$work/files"
     say "Installing RUNOME ..."
+    # The shell with the rights of root reads this text, so nothing in it is filled in here.
+    # shellcheck disable=SC2016
     as_root sh -c 'umask 022; tar -C / -xzf "$1"' sh "$archive"
     install_login_rules
     add_login_account
