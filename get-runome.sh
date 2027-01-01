@@ -13,6 +13,7 @@ OLD_EXTENSION=/var/lib/runome/old
 SELINUX=/sys/fs/selinux/enforce
 SCREEN_LINK=/etc/systemd/system/display-manager.service
 RDM_UNIT=/usr/lib/systemd/system/rdm.service
+RDM_PROGRAM=/usr/bin/rdm
 # Names the login screen that was here before RUNOME, which comes back when RUNOME is removed.
 REPLACED_SCREEN=/var/lib/rdm/replaced
 # Debian names the program of the login screen here, and its updates turn that one on again.
@@ -429,6 +430,15 @@ say_how_to_use() {
     fi
 }
 
+# Names a program in the file of Debian, and remembers the one that was there before RUNOME.
+name_screen_program() {
+    [ -e "$SCREEN_PROGRAM" ] || return 0
+    if [ "$(cat "$SCREEN_PROGRAM")" != "$RDM_PROGRAM" ]; then
+        as_root cp "$SCREEN_PROGRAM" "$REPLACED_PROGRAM"
+    fi
+    echo "$1" | as_root tee "$SCREEN_PROGRAM" >/dev/null
+}
+
 # Uses the login screen of RUNOME, unless the user wants to keep another one.
 choose_login_screen() {
     if [ -d /run/openrc ]; then
@@ -444,6 +454,7 @@ choose_login_screen() {
     link=$(readlink "$SCREEN_LINK" || true)
     used=$(basename "${link:-none}" .service)
     if [ "$used" = rdm ]; then
+        name_screen_program "$RDM_PROGRAM"
         say "The login screen of RUNOME is turned on."
         return
     fi
@@ -451,15 +462,16 @@ choose_login_screen() {
     ! keeps_login_screen || is_kept=yes
     if [ -n "$link" ]; then
         echo "$link" | as_root tee "$REPLACED_SCREEN" >/dev/null
-        [ ! -e "$SCREEN_PROGRAM" ] || as_root cp "$SCREEN_PROGRAM" "$REPLACED_PROGRAM"
         if [ "$is_kept" = yes ]; then
+            # Somebody who went back with systemctl alone still has the name of RUNOME in the file of Debian.
+            [ ! -e "$REPLACED_PROGRAM" ] || name_screen_program "$(cat "$REPLACED_PROGRAM")"
             say "Your login screen ($used) stays. Choose RUNOME there when you log in."
             say "To use the one of RUNOME from the next start on, run:"
-            say_how_to_use "$RDM_UNIT" /usr/bin/rdm
+            say_how_to_use "$RDM_UNIT" "$RDM_PROGRAM"
             return
         fi
     fi
-    [ ! -e "$SCREEN_PROGRAM" ] || echo /usr/bin/rdm | as_root tee "$SCREEN_PROGRAM" >/dev/null
+    name_screen_program "$RDM_PROGRAM"
     as_root systemctl enable --force rdm.service
     as_root systemctl set-default graphical.target
     say "$SCREEN_IS_NEXT"

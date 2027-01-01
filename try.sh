@@ -20,6 +20,14 @@ expect_screen() {
     fi
 }
 
+# Stops the test when the file of Debian names another program than the expected one.
+expect_program() {
+    if [ -e "$screen_program" ] && ! grep -qx "$1" "$screen_program"; then
+        echo "$screen_program names $(cat "$screen_program") instead of $1" >&2
+        exit 1
+    fi
+}
+
 # Adds systemd where the image of a distro leaves it out, which every real computer with it has.
 add_systemd() {
     if command -v apt-get; then
@@ -64,11 +72,12 @@ fi
 if [ "$has_systemd" = yes ]; then
     echo "== login screens"
     expect_screen rdm "after the installation"
-    [ ! -e "$screen_program" ] || grep -qx /usr/bin/rdm "$screen_program"
+    expect_program /usr/bin/rdm
     systemctl enable --force olddm
     expect_screen olddm "after a change by hand"
     sh "$installer" --archive "$archive" >/dev/null
     expect_screen olddm "after an update that has to keep the choice"
+    expect_program /usr/sbin/olddm
     systemctl enable --force rdm
     expect_screen rdm "after a change back by hand"
 fi
@@ -84,6 +93,6 @@ if [ -e /usr/bin/runome-shell ] || [ -e /usr/share/runome ]; then
 fi
 if [ "$has_systemd" = yes ]; then
     expect_screen olddm "after the removal"
-    [ ! -e "$screen_program" ] || grep -qx /usr/sbin/olddm "$screen_program"
+    expect_program /usr/sbin/olddm
 fi
 echo "RUNOME works here"
