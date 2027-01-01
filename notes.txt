@@ -20,6 +20,7 @@ The installer now turns on the login screen of RUNOME, from the next start on. I
 ## Fixed
 
 - The settings service could hang, and then the size of the dock, the resolution and other settings did nothing.
+- In games that run through X11, such as Garry's Mod, a click or the Alt key turned the view.
 - Night Light did not change the colors on some graphics cards.
 - A canceled login or permission question counted as a wrong password.
 - A library could lock up a service for good (RUSTSEC-2026-0752).
