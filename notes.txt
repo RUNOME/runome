@@ -4,4 +4,24 @@ Install or update the whole desktop:
 curl -fsSL https://github.com/RUNOME/runome/releases/latest/download/get-runome.sh | sh
 ```
 
+## Changed in the installer
+
+The installer now turns on the login screen of RUNOME, from the next start on. It prints how to go back to the one you had, and updates keep your choice. `--keep-login-screen` keeps yours from the beginning. If the login screen of RUNOME does not start, your old one takes over.
+
+## New
+
+- The login screen can switch between users, and looks and works more like the one of GNOME.
+- The clock menu has a calendar where you can look at other months, pick a day, and add and remove events. It also shows clocks of other cities and the weather.
+- The settings have a page for online accounts, such as Google, Microsoft 365 and Nextcloud.
+- A question offers to wait or to force quit when a program does not respond.
+- Two fingers turn the pages of the app grid, which can be changed in the touchpad settings. A double click in the top left corner opens the grid.
+- NixOS is supported.
+
+## Fixed
+
+- The settings service could hang, and then the size of the dock, the resolution and other settings did nothing.
+- Night Light did not change the colors on some graphics cards.
+- A canceled login or permission question counted as a wrong password.
+- A library could lock up a service for good (RUSTSEC-2026-0752).
+
 The archives hold the programs for x86_64 and aarch64, with glibc 2.35 or newer or with musl. SHA256SUMS lists their checksums, which the installer compares.
