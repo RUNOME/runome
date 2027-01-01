@@ -104,6 +104,9 @@ jobs:
       - name: List the checksums
         run: |
           cp get-runome.sh archives/
+          checksum() { sha256sum archives/runome-*-"$1"-glibc.tar.gz | cut -d ' ' -f 1; }
+          sed "s/@VERSION@/${GITHUB_REF_NAME#v}/; s/@X86_64_SHA256@/$(checksum x86_64)/; s/@AARCH64_SHA256@/$(checksum aarch64)/" \
+            runome.nix > archives/runome.nix
           cd archives
           sha256sum -- * > SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

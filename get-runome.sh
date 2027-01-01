@@ -12,14 +12,21 @@ OLD_EXTENSION=/var/lib/runome/old
 # This file is there while SELinux guards the system.
 SELINUX=/sys/fs/selinux/enforce
 SCREEN_LINK=/etc/systemd/system/display-manager.service
-# Names the login screen that RUNOME replaced, which comes back when RUNOME is removed.
+RDM_UNIT=/usr/lib/systemd/system/rdm.service
+# Names the login screen that was here before RUNOME, which comes back when RUNOME is removed.
 REPLACED_SCREEN=/var/lib/rdm/replaced
+# Debian names the program of the login screen here, and its updates turn that one on again.
+SCREEN_PROGRAM=/etc/X11/default-display-manager
+REPLACED_PROGRAM=/var/lib/rdm/replaced-program
+# NixOS takes programs only from its configuration, so it gets a module for that.
+NIXOS_MODULE=/etc/nixos/runome.nix
 SCREEN_IS_NEXT="The login screen of RUNOME shows up after the next start of the computer."
 HELP="Installs or updates the RUNOME desktop.
 
 Usage: get-runome.sh [options]
 
-  --login-screen       Use the login screen of RUNOME instead of the one that is there
+  --keep-login-screen  Keep the login screen that is there, where RUNOME shows up as a choice
+  --login-screen       Use the login screen of RUNOME again after another one was chosen
   --version VERSION    Install this version instead of the newest one, such as 0.1.0
   --archive FILE       Install a release archive from this computer, without a download
   --remove             Remove RUNOME again
@@ -79,9 +86,6 @@ library_kind() {
 
 check_system() {
     [ "$(uname -s)" = Linux ] || fail "this works only on Linux."
-    if [ -e /etc/NIXOS ]; then
-        fail "NixOS installs programs only from its own packages, and RUNOME has none yet."
-    fi
     if [ ! -e /run/ostree-booted ] &&
         as_root sh -c "mkdir -p $SHARE && touch $SHARE/.check && rm $SHARE/.check && { rmdir $SHARE || :; }" 2>/dev/null; then
         return
@@ -103,8 +107,7 @@ download() {
     fi
 }
 
-# Gets the archive for this computer and checks that it arrived as it was published.
-get_archive() {
+find_release() {
     if [ -n "$version" ]; then
         place=$RELEASES/download/v$version
     else
@@ -112,12 +115,55 @@ get_archive() {
     fi
     say "Downloading RUNOME ..."
     download "$place/SHA256SUMS" "$work/SHA256SUMS" || fail "the release was not found at $place"
+}
+
+# Gets a file of the release and checks that it arrived as it was published.
+get_file() {
+    download "$place/$1" "$work/$1" || fail "the download of $1 failed."
+    grep -F "  $1" "$work/SHA256SUMS" >"$work/expected"
+    (cd "$work" && sha256sum -c expected >/dev/null) || fail "$1 is damaged, so nothing was installed. Try again."
+}
+
+get_archive() {
+    find_release
     name=$(sed -n "s/^[0-9a-f]*  \(runome-.*-$cpu-$kind\.tar\.gz\)\$/\1/p" "$work/SHA256SUMS")
     [ -n "$name" ] || fail "this release has no build for $cpu with $kind."
-    download "$place/$name" "$work/$name" || fail "the download of $name failed."
-    grep -F "  $name" "$work/SHA256SUMS" >"$work/expected"
-    (cd "$work" && sha256sum -c expected >/dev/null) || fail "$name is damaged, so nothing was installed. Try again."
+    get_file "$name"
     archive=$work/$name
+}
+
+# Prints the files of the configuration that use the module.
+users_of_module() {
+    grep -rlF --include='*.nix' "$(basename "$NIXOS_MODULE")" "$(dirname "$NIXOS_MODULE")" 2>/dev/null || true
+}
+
+add_to_nixos() {
+    [ -z "$archive" ] || fail "NixOS gets RUNOME from its configuration, so --archive does not work here."
+    find_release
+    grep -qF "  $(basename "$NIXOS_MODULE")" "$work/SHA256SUMS" || fail "this release has nothing for NixOS."
+    get_file "$(basename "$NIXOS_MODULE")"
+    as_root install -m 644 "$work/$(basename "$NIXOS_MODULE")" "$NIXOS_MODULE"
+    if [ -n "$(users_of_module)" ]; then
+        say "The new version is in $NIXOS_MODULE. 'sudo nixos-rebuild switch' installs it."
+        return
+    fi
+    say "RUNOME is ready in $NIXOS_MODULE. Two steps are left, because NixOS follows its configuration:"
+    say "1. Add ./$(basename "$NIXOS_MODULE") to the imports in $(dirname "$NIXOS_MODULE")/configuration.nix"
+    if [ "$wants_login_screen" != no ]; then
+        say "   and this line to the file, for the login screen:  services.runome.loginScreen = true;"
+    fi
+    say "2. Run 'sudo nixos-rebuild switch' and restart the computer."
+}
+
+remove_from_nixos() {
+    [ -e "$NIXOS_MODULE" ] || fail "RUNOME is not in $(dirname "$NIXOS_MODULE")."
+    users=$(users_of_module)
+    if [ -n "$users" ]; then
+        fail "take the lines with runome out of these files first, then run this again:
+$users"
+    fi
+    as_root rm "$NIXOS_MODULE"
+    say "The module is gone. 'sudo nixos-rebuild switch' removes the programs."
 }
 
 # Installs packages, and those that fail one by one so that the others still arrive.
@@ -139,15 +185,17 @@ install_packages() {
     if has pacman; then
         needed="libinput libxkbcommon seatd mesa wayland pam libpipewire xkeyboard-config dbus polkit adwaita-fonts tzdata"
         useful="xorg-xwayland pipewire wireplumber pipewire-pulse xdg-desktop-portal-gtk gsettings-desktop-schemas dconf
-            adwaita-icon-theme noto-fonts sound-theme-freedesktop upower bluez gvfs hunspell-en_us hwdata"
-        as_root pacman -Sy --needed --noconfirm $needed || return 1
+            adwaita-icon-theme noto-fonts sound-theme-freedesktop upower bluez gvfs hunspell-en_us hwdata
+            curl gnome-online-accounts-gtk"
+        # New package lists without an update of the system would mix old and new libraries, so they are only the second try.
+        as_root pacman -S --needed --noconfirm $needed || as_root pacman -Sy --needed --noconfirm $needed || return 1
         install_useful as_root pacman -S --needed --noconfirm
     elif has apt-get; then
         needed="libinput10 libxkbcommon0 libseat1 libgbm1 libegl1 libgles2 libgl1-mesa-dri libudev1 libpam0g
             libwayland-server0 libpipewire-0.3-0 xkb-data dbus-user-session libpam-systemd polkitd fonts-inter fonts-noto-mono tzdata"
         useful="xwayland pipewire wireplumber pipewire-pulse xdg-desktop-portal-gtk gsettings-desktop-schemas dconf-cli
             libglib2.0-bin adwaita-icon-theme fonts-noto-core sound-theme-freedesktop upower bluez gvfs-backends
-            hunspell-en-us pkexec"
+            hunspell-en-us pkexec curl gnome-online-accounts-gtk"
         as_root apt-get update -q >"$work/packages.log" 2>&1 || return 1
         as_root env DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends $needed || return 1
         install_useful as_root env DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends
@@ -156,7 +204,7 @@ install_packages() {
             libwayland-server systemd-pam pam pipewire-libs xkeyboard-config dbus-daemon polkit adwaita-sans-fonts adwaita-mono-fonts tzdata"
         useful="xorg-x11-server-Xwayland pipewire wireplumber pipewire-pulseaudio xdg-desktop-portal-gtk
             gsettings-desktop-schemas dconf glib2 adwaita-icon-theme google-noto-sans-fonts sound-theme-freedesktop
-            upower bluez gvfs hunspell-en-US hwdata"
+            upower bluez gvfs hunspell-en-US hwdata curl gnome-online-accounts-gtk"
         as_root dnf install -qy --setopt=install_weak_deps=False $needed || return 1
         install_useful as_root dnf install -qy --setopt=install_weak_deps=False
     elif has zypper; then
@@ -164,21 +212,21 @@ install_packages() {
             libwayland-server0 libpipewire-0_3-0 xkeyboard-config dbus-1 systemd polkit adwaita-fonts timezone"
         useful="xwayland pipewire wireplumber pipewire-pulseaudio xdg-desktop-portal-gtk gsettings-desktop-schemas
             dconf glib2-tools adwaita-icon-theme google-noto-sans-fonts sound-theme-freedesktop upower bluez gvfs
-            myspell-en_US hwdata"
+            myspell-en_US hwdata curl"
         as_root zypper -q --non-interactive install --no-recommends $needed || return 1
         install_useful as_root zypper -q --non-interactive install --no-recommends
     elif has apk; then
         needed="libinput-libs libxkbcommon libseat mesa-gbm mesa-egl mesa-gles mesa-dri-gallium linux-pam
             wayland-libs-server util-linux-login pipewire-libs libgcc xkeyboard-config dbus elogind polkit-elogind adwaita-fonts tzdata"
         useful="xwayland pipewire wireplumber pipewire-pulse xdg-desktop-portal-gtk gsettings-desktop-schemas dconf glib
-            adwaita-icon-theme font-noto sound-theme-freedesktop upower bluez gvfs hunspell-en hwdata-pci"
+            adwaita-icon-theme font-noto sound-theme-freedesktop upower bluez gvfs hunspell-en hwdata-pci curl"
         as_root apk add -q $needed || return 1
         install_useful as_root apk add -q
     elif has xbps-install; then
         needed="libinput libxkbcommon libseat libgbm libEGL libGLES mesa-dri eudev-libudev pam libpipewire libgcc
             wayland xkeyboard-config dbus elogind polkit adwaita-fonts tzdata"
         useful="xorg-server-xwayland pipewire wireplumber xdg-desktop-portal-gtk gsettings-desktop-schemas dconf glib
-            adwaita-icon-theme noto-fonts-ttf sound-theme-freedesktop upower bluez gvfs hunspell-en_US hwids"
+            adwaita-icon-theme noto-fonts-ttf sound-theme-freedesktop upower bluez gvfs hunspell-en_US hwids curl"
         as_root xbps-install -Sy $needed || return 1
         install_useful as_root xbps-install -y
     else
@@ -217,7 +265,7 @@ remove_files() {
     comm -23 "$work/old" "$work/new" | while read -r file; do
         case $file in
         /usr/*) [ -n "$base" ] || as_root rm -f "$file" ;;
-        /etc/pam.d/* | /etc/init.d/rdm | /etc/sv/rdm/run | /etc/systemd/system/rdm.service) as_root rm -f "$file" ;;
+        /etc/pam.d/* | /etc/init.d/rdm | /etc/sv/rdm/run | /etc/systemd/system/rdm*.service) as_root rm -f "$file" ;;
         esac
     done
 }
@@ -247,7 +295,8 @@ add_seat_library() {
 activate_extension() {
     add_seat_library
     # The login screen starts before systemd knows the units of extensions, so its unit is in /etc.
-    install_file /usr/lib/systemd/system/rdm.service /etc/systemd/system/rdm.service
+    install_file "$RDM_UNIT" /etc/systemd/system/rdm.service
+    install_file /usr/lib/systemd/system/rdm-failed.service /etc/systemd/system/rdm-failed.service
     as_root mkdir -p "$base/usr/lib/extension-release.d" "$(dirname "$EXTENSION")"
     echo "ID=_any" | as_root tee "$base/usr/lib/extension-release.d/extension-release.runome" >/dev/null
     labels=/etc/selinux/targeted/contexts/files/file_contexts
@@ -313,8 +362,10 @@ choose_with_openrc() {
     for screen in gdm sddm lightdm lxdm greetd ly display-manager; do
         [ ! -e "/etc/runlevels/default/$screen" ] || others="$others $screen"
     done
-    if [ -n "$others" ] && [ "$wants_login_screen" = no ]; then
-        keep_login_screen "$others"
+    if [ -n "$others" ] && keeps_login_screen; then
+        echo "${others##* }" | as_root tee "$REPLACED_SCREEN" >/dev/null
+        say "Your login screen (${others# }) stays. Choose RUNOME there when you log in."
+        say "To use the one of RUNOME, run this again with --login-screen."
         return
     fi
     for screen in $others; do
@@ -361,12 +412,24 @@ choose_with_runit() {
     done
 }
 
-keep_login_screen() {
-    say "Your login screen (${1# }) stays. Choose RUNOME there when you log in."
-    say "To use the one of RUNOME too, run this again with --login-screen."
+# Tells whether the login screen that is there stays, because the user wants it or went back to it after a change.
+keeps_login_screen() {
+    [ "$wants_login_screen" = no ] || { [ -z "$wants_login_screen" ] && [ -e "$REPLACED_SCREEN" ]; }
 }
 
-# Shows the login screen of RUNOME if there is none yet or the user wants it.
+# Prints the commands that turn on a login screen, which are not the same for all of them.
+say_how_to_use() {
+    unit=$1
+    program=$2
+    [ ! -e "$SCREEN_PROGRAM" ] || say "  echo $program | sudo tee $SCREEN_PROGRAM"
+    if grep -q '^Alias=display-manager.service' "$unit"; then
+        say "  sudo systemctl enable --force $(basename "$unit" .service)"
+    else
+        say "  sudo ln -sf $unit $SCREEN_LINK"
+    fi
+}
+
+# Uses the login screen of RUNOME, unless the user wants to keep another one.
 choose_login_screen() {
     if [ -d /run/openrc ]; then
         choose_with_openrc
@@ -381,15 +444,28 @@ choose_login_screen() {
     link=$(readlink "$SCREEN_LINK" || true)
     used=$(basename "${link:-none}" .service)
     if [ "$used" = rdm ]; then
+        say "The login screen of RUNOME is turned on."
         return
     fi
-    if [ "$used" = none ] || [ "$wants_login_screen" = yes ]; then
-        [ -z "$link" ] || echo "$link" | as_root tee "$REPLACED_SCREEN" >/dev/null
-        as_root systemctl enable --force rdm.service
-        as_root systemctl set-default graphical.target
-        say "$SCREEN_IS_NEXT"
-    else
-        keep_login_screen "$used"
+    is_kept=no
+    ! keeps_login_screen || is_kept=yes
+    if [ -n "$link" ]; then
+        echo "$link" | as_root tee "$REPLACED_SCREEN" >/dev/null
+        [ ! -e "$SCREEN_PROGRAM" ] || as_root cp "$SCREEN_PROGRAM" "$REPLACED_PROGRAM"
+        if [ "$is_kept" = yes ]; then
+            say "Your login screen ($used) stays. Choose RUNOME there when you log in."
+            say "To use the one of RUNOME from the next start on, run:"
+            say_how_to_use "$RDM_UNIT" /usr/bin/rdm
+            return
+        fi
+    fi
+    [ ! -e "$SCREEN_PROGRAM" ] || echo /usr/bin/rdm | as_root tee "$SCREEN_PROGRAM" >/dev/null
+    as_root systemctl enable --force rdm.service
+    as_root systemctl set-default graphical.target
+    say "$SCREEN_IS_NEXT"
+    if [ -n "$link" ] && [ -e "$link" ]; then
+        say "To go back to your old one ($used), run:"
+        say_how_to_use "$link" "$(cat "$REPLACED_PROGRAM" 2>/dev/null || true)"
     fi
 }
 
@@ -434,14 +510,28 @@ install_runome() {
     fi
 }
 
+# Finds another login screen for somebody who turned on the one of RUNOME by hand.
+find_other_login_screen() {
+    for screen in gdm gdm3 sddm plasmalogin lightdm lxdm; do
+        for folder in /usr/lib/systemd/system /lib/systemd/system; do
+            if [ -e "$folder/$screen.service" ]; then
+                echo "$folder/$screen.service"
+                return
+            fi
+        done
+    done
+}
+
 # Turns the login screen of RUNOME off and the one that was there before on again.
 restore_login_screen() {
     before=$(as_root cat "$REPLACED_SCREEN" 2>/dev/null) || before=
     used=$(readlink "$SCREEN_LINK" || true)
     if [ "$(basename "${used:-none}")" = rdm.service ]; then
         as_root systemctl disable rdm.service
+        [ -n "$before" ] || before=$(find_other_login_screen)
         if [ -e "$before" ]; then
             as_root ln -s "$before" "$SCREEN_LINK"
+            [ ! -e "$REPLACED_PROGRAM" ] || as_root cp "$REPLACED_PROGRAM" "$SCREEN_PROGRAM"
         else
             before=
         fi
@@ -449,9 +539,10 @@ restore_login_screen() {
         as_root rc-update del rdm default
         [ -z "$before" ] || as_root rc-update add "$before" default || before=
     else
+        as_root rm -f "$REPLACED_SCREEN" "$REPLACED_PROGRAM"
         return 0
     fi
-    as_root rm -f "$REPLACED_SCREEN"
+    as_root rm -f "$REPLACED_SCREEN" "$REPLACED_PROGRAM"
     if [ -n "$before" ]; then
         say "The login screen $(basename "$before" .service) is back from the next start on."
     else
@@ -493,11 +584,12 @@ main() {
     archive=
     base=
     version=
-    wants_login_screen=no
+    wants_login_screen=
     wants_removal=no
     while [ $# -gt 0 ]; do
         case $1 in
         --login-screen) wants_login_screen=yes ;;
+        --keep-login-screen) wants_login_screen=no ;;
         --remove) wants_removal=yes ;;
         --version | --archive)
             [ $# -gt 1 ] || fail "$1 needs a value, see --help"
@@ -518,7 +610,11 @@ main() {
     done
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
-    if [ "$wants_removal" = yes ]; then
+    if [ -e /etc/NIXOS ] && [ "$wants_removal" = yes ]; then
+        remove_from_nixos
+    elif [ -e /etc/NIXOS ]; then
+        add_to_nixos
+    elif [ "$wants_removal" = yes ]; then
         remove_runome
     else
         install_runome
